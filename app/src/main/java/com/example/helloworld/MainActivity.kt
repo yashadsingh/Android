@@ -1,8 +1,10 @@
 package com.example.helloworld
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,17 +19,28 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.example.helloworld.ui.theme.HelloWorldTheme
+import kotlinx.coroutines.*
 
 class MainActivity : ComponentActivity() {
+
+    private lateinit var wifiManager: WifiManager
+    private val api = JarvisApiService.create()
+    private var isScanning = false
+    private val lastRooms = mutableListOf<String>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        requestMicPermission()
+        wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        requestPermissions()
 
         // Start wake word service
         val intent = Intent(this, WakeWordService::class.java)
-        startService(intent)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
 
         enableEdgeToEdge()
 
@@ -38,62 +51,127 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestMicPermission() {
-        if (ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
+    private fun requestPermissions() {
+        val permissions = arrayOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.ACCESS_WIFI_STATE,
+            Manifest.permission.CHANGE_WIFI_STATE
+        )
+        
+        val missingPermissions = permissions.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
 
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.RECORD_AUDIO),
-                1
-            )
+        if (missingPermissions.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missingPermissions.toTypedArray(), 1)
         }
     }
-}
 
-@Composable
-fun JarvisScreen() {
+    private fun scanWifi(): Map<String, Int> {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return emptyMap()
+        }
 
-    var status by remember { mutableStateOf("Listening for 'Hello Jarvis'") }
+        @Suppress("DEPRECATION")
+        wifiManager.startScan()
+        val results = wifiManager.scanResults
+        val wifiMap = mutableMapOf<String, Int>()
 
-    Scaffold { padding ->
+        for (result in results) {
+            if (result.level > -85) { // filter weak signals
+                wifiMap[result.BSSID] = result.level
+            }
+        }
+        return wifiMap
+    }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+    private fun smooth(room: String): String {
+        lastRooms.add(room)
+        if (lastRooms.size > 5) lastRooms.removeAt(0)
 
-            Text(
-                text = "Jarvis Assistant",
-                style = MaterialTheme.typography.headlineMedium
-            )
+        return lastRooms.groupBy { it }
+            .maxByOrNull { it.value.size }
+            ?.key ?: room
+    }
 
-            Spacer(modifier = Modifier.height(20.dp))
-
-            Text(text = status)
-
-            Spacer(modifier = Modifier.height(30.dp))
-
-            Button(onClick = {
-                status = "Wake word engine running..."
-            }) {
-
-                Text("Start Jarvis")
+    private fun startContinuousScan(updateUI: (String) -> Unit) {
+        isScanning = true
+        CoroutineScope(Dispatchers.IO).launch {
+            while (isScanning) {
+                try {
+                    val wifi = scanWifi()
+                    if (wifi.isNotEmpty()) {
+                        val response = api.detectRoom(WifiRequest(wifi)).execute()
+                        if (response.isSuccessful) {
+                            val room = response.body()?.room ?: "Unknown"
+                            val stableRoom = smooth(room)
+                            withContext(Dispatchers.Main) {
+                                updateUI(stableRoom)
+                            }
+                        }
+                    }
+                    delay(5000)
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        updateUI("Error: ${e.message}")
+                    }
+                    delay(5000)
+                }
             }
         }
     }
-}
 
-@Preview(showBackground = true)
-@Composable
-fun JarvisPreview() {
-    HelloWorldTheme {
-        JarvisScreen()
+    @Composable
+    fun JarvisScreen() {
+        var status by remember { mutableStateOf("Listening for 'Jarvis'") }
+        var currentRoom by remember { mutableStateOf("Unknown") }
+
+        Scaffold { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "Jarvis Assistant",
+                    style = MaterialTheme.typography.headlineMedium
+                )
+
+                Spacer(modifier = Modifier.height(20.dp))
+                Text(text = status)
+                
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Current Room: $currentRoom",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+
+                Spacer(modifier = Modifier.height(30.dp))
+
+                Row {
+                    Button(onClick = {
+                        status = "Tracking active..."
+                        startContinuousScan { room ->
+                            currentRoom = room
+                        }
+                    }) {
+                        Text("Start Tracking")
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Button(onClick = {
+                        isScanning = false
+                        status = "Tracking stopped"
+                    }) {
+                        Text("Stop")
+                    }
+                }
+            }
+        }
     }
 }
