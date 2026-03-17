@@ -22,6 +22,11 @@ data class RoomResponse(
     val room: String
 )
 
+data class CollectRoomRequest(
+    val room: String,
+    val wifi: Map<String, Int>
+)
+
 interface JarvisApiService {
     @Streaming
     @POST("api/jarvis/voice")
@@ -29,6 +34,9 @@ interface JarvisApiService {
 
     @POST("detect-room")
     fun detectRoom(@Body request: WifiRequest): Call<RoomResponse>
+
+    @POST("save-sample")
+    fun collectRoom(@Body request: CollectRoomRequest): Call<ResponseBody>
 
     companion object {
         private const val BASE_URL = "https://jarvis-production-be6c.up.railway.app/" // Use 10.0.2.2 for host localhost from emulator
